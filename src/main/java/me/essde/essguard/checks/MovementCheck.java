@@ -1,7 +1,6 @@
 package me.essde.essguard.checks;
 
 import me.essde.essguard.EssGuard;
-import me.essde.essguard.PlayerData;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
 import org.bukkit.Material;
@@ -23,18 +22,78 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.util.BoundingBox;
 import org.bukkit.util.VoxelShape;
+import org.bukkit.event.Listener;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerRespawnEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.event.player.PlayerVelocityEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Conservative server-side movement checks (Speed / Fly / Jesus) for Paper 1.21.4, Java 21.
  * Uses attributes, multi-tick evidence windows and loaded-chunk-only world queries.
  * Heuristic checks are alert-only and require live server tuning.
  */
-public final class MovementCheck {
+public final class MovementCheck implements Listener {
+    private final Map<UUID, PlayerData> playerData = new ConcurrentHashMap<>();
     private static final double WALK_BLOCKS_PER_ATTR = 2.158D;
     private static final double AIR_FACTOR = 1.45D;
     private final EssGuard plugin;
 
     public MovementCheck(EssGuard plugin) { this.plugin = plugin; }
+
+    public PlayerData getData(Player player) {
+        return playerData.computeIfAbsent(player.getUniqueId(), key -> new PlayerData());
+    }
+
+    public void shutdown() {
+        playerData.clear();
+    }
+
+    private boolean isInGrace(PlayerData data) {
+        long now = System.currentTimeMillis();
+        return now - data.getLastVelocityMs() < plugin.getConfig().getLong("safety.velocity-grace-ms", 950L)
+                || now - data.getLastDamageMs() < plugin.getConfig().getLong("safety.damage-grace-ms", 600L);
+    }
+
+    @EventHandler
+    public void onJoin(PlayerJoinEvent event) {
+        getData(event.getPlayer()).initialize(event.getPlayer().getLocation(), System.nanoTime(), 0);
+    }
+
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        playerData.remove(event.getPlayer().getUniqueId());
+        plugin.getViolations().clear(event.getPlayer());
+    }
+
+    @EventHandler
+    public void onTeleport(PlayerTeleportEvent event) {
+        if (event.isCancelled() || event.getTo() == null) return;
+        getData(event.getPlayer()).initialize(event.getTo(), System.nanoTime(), 0);
+    }
+
+    @EventHandler
+    public void onRespawn(PlayerRespawnEvent event) {
+        getData(event.getPlayer()).initialize(event.getRespawnLocation(), System.nanoTime(), 0);
+    }
+
+    @EventHandler
+    public void onVelocity(PlayerVelocityEvent event) {
+        if (!event.isCancelled()) getData(event.getPlayer()).setLastVelocityMs(System.currentTimeMillis());
+    }
+
+    @EventHandler
+    public void onDamage(EntityDamageEvent event) {
+        if (!event.isCancelled() && event.getEntity() instanceof Player player) {
+            getData(player).setLastDamageMs(System.currentTimeMillis());
+        }
+    }
 
     public void sample(Player p, int serverTick, long nowNs, boolean serverLag) {
         if (!p.isOnline() || p.isDead()) return;
@@ -44,7 +103,7 @@ public final class MovementCheck {
         boolean jesusOn = cfg.getBoolean("checks.jesus.enabled", true);
         if (!speedOn && !flyOn && !jesusOn) return;
 
-        PlayerData pd = plugin.getData(p);
+        PlayerData pd = getData(p);
         Location current = p.getLocation();
         if (p.getPing() > cfg.getInt("safety.max-ping-ms-for-movement", 450)) {
             resetSoft(pd, current, nowNs, serverTick);
@@ -68,7 +127,7 @@ public final class MovementCheck {
             resetSoft(pd, current, nowNs, serverTick);
             return;
         }
-        if (plugin.isInGrace(p) || isGlobalExempt(p) || hasCustomScale(p)) {
+        if (isInGrace(pd) || isGlobalExempt(p) || hasCustomScale(p)) {
             resetSoft(pd, current, nowNs, serverTick);
             return;
         }
@@ -495,4 +554,157 @@ public final class MovementCheck {
         pd.setLastInWater(false);
         pd.setLastSwimming(false);
     }
+
+    // Per-player movement state is kept with the movement checks that consume it.
+    public static final class PlayerData {
+    private Location lastLocation;
+    private Location previousLocation;
+    private long lastSampleNs;
+    private int sampleTick;
+    private boolean initialized;
+
+    private boolean lastOnGround;
+    private boolean lastInWater;
+    private boolean lastSwimming;
+    private int airborneTicks;
+    private int sinceGroundTicks;
+    private int jumpTicks;
+    private int groundTransitions;
+
+    private int speedWindowTicks;
+    private int speedOverspeedTicks;
+    private int severeSpeedTicks;
+    private double speedWindowDistance;
+    private double speedWindowAllowedDistance;
+
+    private int hoverTicks;
+    private int suspiciousVerticalTicks;
+    private int impossibleRiseTicks;
+
+    private int waterSurfaceTicks;
+    private int jesusCandidateTicks;
+    private int jesusStableTicks;
+
+    private long lastVelocityMs;
+    private long lastDamageMs;
+
+    private double lastDx;
+    private double lastDy;
+    private double lastDz;
+    private double lastHorizontal;
+    private double lastY;
+    private double lastVerticalVelocity;
+
+    public void initialize(Location location, long nowNs, int tick) {
+        lastLocation = location.clone();
+        previousLocation = location.clone();
+        lastSampleNs = nowNs;
+        sampleTick = tick;
+        initialized = true;
+        lastOnGround = false;
+        lastInWater = false;
+        lastSwimming = false;
+        lastDx = lastDy = lastDz = lastHorizontal = lastY = lastVerticalVelocity = 0.0D;
+        resetMovementEvidence();
+    }
+
+    public void resetMovementEvidence() {
+        airborneTicks = 0;
+        sinceGroundTicks = 0;
+        jumpTicks = 0;
+        groundTransitions = 0;
+        speedWindowTicks = 0;
+        speedOverspeedTicks = 0;
+        severeSpeedTicks = 0;
+        speedWindowDistance = 0.0D;
+        speedWindowAllowedDistance = 0.0D;
+        hoverTicks = 0;
+        suspiciousVerticalTicks = 0;
+        impossibleRiseTicks = 0;
+        waterSurfaceTicks = 0;
+        jesusCandidateTicks = 0;
+        jesusStableTicks = 0;
+    }
+
+    public void recordSample(double horizontal, double dy, boolean onGround, boolean inWater) {
+        // Keep previous-tick ground/water state intact until the caller finishes its checks.
+        lastHorizontal = horizontal;
+        lastVerticalVelocity = dy;
+    }
+
+    public boolean isInitialized() { return initialized; }
+    public Location getLastLocation() { return lastLocation; }
+    public void setLastLocation(Location value) {
+        lastLocation = value == null ? null : value.clone();
+        if (value != null) initialized = true;
+    }
+    public Location getPreviousLocation() { return previousLocation; }
+    public void setPreviousLocation(Location value) {
+        previousLocation = value == null ? null : value.clone();
+    }
+
+    public long getLastSampleNs() { return lastSampleNs; }
+    public void setLastSampleNs(long value) { lastSampleNs = value; }
+    public int getSampleTick() { return sampleTick; }
+    public void setSampleTick(int value) { sampleTick = value; }
+
+    public boolean isLastOnGround() { return lastOnGround; }
+    public void setLastOnGround(boolean value) { lastOnGround = value; }
+    public boolean isLastInWater() { return lastInWater; }
+    public void setLastInWater(boolean value) { lastInWater = value; }
+    public boolean isLastSwimming() { return lastSwimming; }
+    public void setLastSwimming(boolean value) { lastSwimming = value; }
+
+    public int getAirborneTicks() { return airborneTicks; }
+    public void setAirborneTicks(int value) { airborneTicks = Math.max(0, value); }
+    public int getSinceGroundTicks() { return sinceGroundTicks; }
+    public void setSinceGroundTicks(int value) { sinceGroundTicks = Math.max(0, value); }
+    public int getJumpTicks() { return jumpTicks; }
+    public void setJumpTicks(int value) { jumpTicks = Math.max(0, value); }
+    public int getGroundTransitions() { return groundTransitions; }
+    public void setGroundTransitions(int value) { groundTransitions = Math.max(0, value); }
+
+    public int getSpeedWindowTicks() { return speedWindowTicks; }
+    public void setSpeedWindowTicks(int value) { speedWindowTicks = Math.max(0, value); }
+    public int getSpeedOverspeedTicks() { return speedOverspeedTicks; }
+    public void setSpeedOverspeedTicks(int value) { speedOverspeedTicks = Math.max(0, value); }
+    public int getSevereSpeedTicks() { return severeSpeedTicks; }
+    public void setSevereSpeedTicks(int value) { severeSpeedTicks = Math.max(0, value); }
+    public double getSpeedWindowDistance() { return speedWindowDistance; }
+    public void setSpeedWindowDistance(double value) { speedWindowDistance = Math.max(0.0D, value); }
+    public double getSpeedWindowAllowedDistance() { return speedWindowAllowedDistance; }
+    public void setSpeedWindowAllowedDistance(double value) { speedWindowAllowedDistance = Math.max(0.0D, value); }
+
+    public int getHoverTicks() { return hoverTicks; }
+    public void setHoverTicks(int value) { hoverTicks = Math.max(0, value); }
+    public int getSuspiciousVerticalTicks() { return suspiciousVerticalTicks; }
+    public void setSuspiciousVerticalTicks(int value) { suspiciousVerticalTicks = Math.max(0, value); }
+    public int getImpossibleRiseTicks() { return impossibleRiseTicks; }
+    public void setImpossibleRiseTicks(int value) { impossibleRiseTicks = Math.max(0, value); }
+
+    public int getWaterSurfaceTicks() { return waterSurfaceTicks; }
+    public void setWaterSurfaceTicks(int value) { waterSurfaceTicks = Math.max(0, value); }
+    public int getJesusCandidateTicks() { return jesusCandidateTicks; }
+    public void setJesusCandidateTicks(int value) { jesusCandidateTicks = Math.max(0, value); }
+    public int getJesusStableTicks() { return jesusStableTicks; }
+    public void setJesusStableTicks(int value) { jesusStableTicks = Math.max(0, value); }
+
+    public long getLastVelocityMs() { return lastVelocityMs; }
+    public void setLastVelocityMs(long value) { lastVelocityMs = value; }
+    public long getLastDamageMs() { return lastDamageMs; }
+    public void setLastDamageMs(long value) { lastDamageMs = value; }
+
+    public double getLastDx() { return lastDx; }
+    public void setLastDx(double value) { lastDx = value; }
+    public double getLastDy() { return lastDy; }
+    public void setLastDy(double value) { lastDy = value; }
+    public double getLastDz() { return lastDz; }
+    public void setLastDz(double value) { lastDz = value; }
+    public double getLastHorizontal() { return lastHorizontal; }
+    public void setLastHorizontal(double value) { lastHorizontal = value; }
+    public double getLastY() { return lastY; }
+    public void setLastY(double value) { lastY = value; }
+    public double getLastVerticalVelocity() { return lastVerticalVelocity; }
+    public void setLastVerticalVelocity(double value) { lastVerticalVelocity = value; }
+}
 }
