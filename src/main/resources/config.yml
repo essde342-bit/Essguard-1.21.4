@@ -8,8 +8,16 @@ safety:
   max-sample-gap-ms: 130
   velocity-grace-ms: 950
   damage-grace-ms: 600
+  teleport-grace-ms: 1000
+  post-exempt-grace-ms: 500
 
 checks:
+  reach:
+    enabled: true
+    max-ping-ms: 400
+    tolerance: 0.20
+    history-slack-ms: 100
+
   speed:
     enabled: true
     window-ticks: 10
