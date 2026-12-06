@@ -9,6 +9,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class EssGuard extends JavaPlugin {
     private ViolationManager violations;
     private MovementCheck movement;
+    private CombatCheck combat;
     private int tick;
     private long previousTickNs;
 
@@ -17,9 +18,10 @@ public final class EssGuard extends JavaPlugin {
         saveDefaultConfig();
         violations = new ViolationManager(this);
         movement = new MovementCheck(this);
+        combat = new CombatCheck(this);
 
         Bukkit.getPluginManager().registerEvents(movement, this);
-        Bukkit.getPluginManager().registerEvents(new CombatCheck(this), this);
+        Bukkit.getPluginManager().registerEvents(combat, this);
 
         Bukkit.getScheduler().runTaskTimer(this, () -> {
             tick++;
@@ -68,6 +70,7 @@ public final class EssGuard extends JavaPlugin {
     @Override
     public void onDisable() {
         if (movement != null) movement.shutdown();
+        if (combat != null) combat.shutdown();
         previousTickNs = 0L;
     }
 
