@@ -192,7 +192,7 @@ public final class MovementCheck implements Listener {
         else clearSpeed(pd);
         if (flyOn) fly(p, pd, env, current, dy, horizontal, onGround, inWater, ticks, cfg);
         else clearFly(pd);
-        if (jesusOn) jesus(p, pd, env, current, dy, horizontal, inWater, onGround, cfg);
+        if (jesusOn) jesus(p, pd, env, current, dy, horizontal, onGround, cfg);
         else clearJesus(pd);
 
         pd.setLastDx(dx);
@@ -328,30 +328,42 @@ public final class MovementCheck implements Listener {
     }
 
     private void jesus(Player p, PlayerData pd, Surroundings env, Location to, double dy, double horizontal,
-                       boolean inWater, boolean onGround, FileConfiguration cfg) {
-        if (jesusExempt(env) || inWater) {
+                       boolean onGround, FileConfiguration cfg) {
+        if (jesusExempt(env)) {
             clearJesus(pd);
             return;
         }
-        World w = to.getWorld();
-        int x = to.getBlockX(), z = to.getBlockZ();
-        Block below = blockAt(w, x, (int) Math.floor(to.getY() - 0.05D), z);
-        Block feet = blockAt(w, x, to.getBlockY(), z);
-        if (below == null || feet == null) {
+
+        // Detect a real water surface under the player's bounding box. Do not use
+        // Player#isInWater here: its contact state can briefly be true at the surface.
+        if (!hasWaterSurfaceUnderFeet(p)) {
             clearJesus(pd);
             return;
         }
-        boolean waterBelow = isPureWater(below.getType());
-        boolean feetPassable = feet.isPassable() && !isWater(feet);
+
+        BoundingBox box = p.getBoundingBox();
+        int feetX = (int) Math.floor((box.getMinX() + box.getMaxX()) * 0.5D);
+        int feetZ = (int) Math.floor((box.getMinZ() + box.getMaxZ()) * 0.5D);
+        int feetY = (int) Math.floor(box.getMinY() + 0.02D);
+        Block feet = blockAt(to.getWorld(), feetX, feetY, feetZ);
+        if (feet == null || !feet.isPassable() || isWater(feet)) {
+            clearJesus(pd);
+            return;
+        }
+
         boolean moving = horizontal >= cfg.getDouble("checks.jesus.min-horizontal", 0.075D);
         boolean stableY = Math.abs(dy) <= cfg.getDouble("checks.jesus.max-dy", 0.025D);
-        boolean noSolidSupport = !onGround; // same value hasGroundSupport() gave for this sample
-        if (waterBelow && feetPassable && moving && stableY && noSolidSupport)
+        boolean noSolidSupport = !onGround;
+
+        if (moving && stableY && noSolidSupport)
             pd.setJesusCandidateTicks(pd.getJesusCandidateTicks() + 1);
-        else pd.setJesusCandidateTicks(Math.max(0, pd.getJesusCandidateTicks() - 2));
-        if (waterBelow && stableY && horizontal > 0.04D)
+        else
+            pd.setJesusCandidateTicks(Math.max(0, pd.getJesusCandidateTicks() - 2));
+
+        if (stableY && horizontal > 0.04D)
             pd.setJesusStableTicks(pd.getJesusStableTicks() + 1);
-        else pd.setJesusStableTicks(Math.max(0, pd.getJesusStableTicks() - 1));
+        else
+            pd.setJesusStableTicks(Math.max(0, pd.getJesusStableTicks() - 1));
 
         int need = cfg.getInt("checks.jesus.surface-ticks", 14);
         boolean candidate = pd.getJesusCandidateTicks() >= need;
@@ -366,7 +378,51 @@ public final class MovementCheck implements Listener {
                             pd.getJesusCandidateTicks(), pd.getJesusStableTicks(), horizontal));
             pd.setJesusCandidateTicks(0);
             pd.setJesusStableTicks(0);
-        } else plugin.getViolations().reward(p, "Jesus", 0.25D);
+        }
+        // Do not reward every clean sample here. That erased the 1.5 VL evidence
+        // long before the next confirmation sample could reach the alert threshold.
+        // ViolationManager already applies a slow global decay once per second.
+    }
+
+    /**
+     * Checks whether a majority of the player's footprint is directly above a
+     * full water block surface. This avoids relying on the player's center block
+     * or the transient Bukkit in-water state.
+     */
+    private boolean hasWaterSurfaceUnderFeet(Player p) {
+        BoundingBox box = p.getBoundingBox();
+        World w = p.getWorld();
+        double minX = box.getMinX();
+        double maxX = box.getMaxX();
+        double minZ = box.getMinZ();
+        double maxZ = box.getMaxZ();
+        double feetY = box.getMinY();
+        double footprint = Math.max(0.001D, (maxX - minX) * (maxZ - minZ));
+        double waterArea = 0.0D;
+
+        int x0 = (int) Math.floor(minX + 0.001D);
+        int x1 = (int) Math.floor(maxX - 0.001D);
+        int z0 = (int) Math.floor(minZ + 0.001D);
+        int z1 = (int) Math.floor(maxZ - 0.001D);
+        int y = (int) Math.floor(feetY - 0.10D);
+
+        for (int x = x0; x <= x1; x++) {
+            for (int z = z0; z <= z1; z++) {
+                Block water = blockAt(w, x, y, z);
+                if (water == null || water.getType() != Material.WATER) continue;
+
+                double surfaceY = y + 1.0D;
+                double surfaceGap = feetY - surfaceY;
+                if (surfaceGap < -0.03D || surfaceGap > 0.10D) continue;
+
+                double overlapX = Math.max(0.0D,
+                        Math.min(maxX, x + 1.0D) - Math.max(minX, x));
+                double overlapZ = Math.max(0.0D,
+                        Math.min(maxZ, z + 1.0D) - Math.max(minZ, z));
+                waterArea += overlapX * overlapZ;
+            }
+        }
+        return waterArea / footprint >= 0.50D;
     }
 
     // ---- exemptions --------------------------------------------------------------------------
