@@ -20,3 +20,13 @@ Output: target/EssGuard-1.21.4.jar.
 ## Important
 
 This is an early development build, not a production-certified anti-cheat. The checks are heuristic, not a packet-level movement simulator, and require live testing with normal players, different ping, effects, terrain, vehicles, knockback, and server load. Alerts are not proof for punishment. This build does not automatically kick or ban players.
+
+
+## Source layout
+
+- `EssGuard.java` — plugin startup, scheduler, and admin command.
+- `checks/MovementCheck.java` — Speed, Fly, Jesus, movement sampling, movement event handling, grace periods, and per-player movement state.
+- `checks/CombatCheck.java` — combat event handling and melee Reach checks.
+- `ViolationManager.java` — shared violation levels, decay, and staff alerts.
+
+Movement-specific state is nested inside `MovementCheck`; the former standalone `PlayerData.java` has been removed.
